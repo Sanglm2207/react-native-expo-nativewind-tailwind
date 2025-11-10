@@ -1,44 +1,37 @@
+import { sendMessage } from '@/services/WebSocketService';
+import { AppDispatch, RootState } from '@/store';
+import { ChatMessage } from '@/store/message';
+import { fetchMessages } from '@/store/message/actions';
+import { addMessage, clearMessages } from '@/store/message/reducers';
+import { selectAllMessages, selectMessageStatus } from '@/store/message/selectors';
+import { selectAllChatRooms } from '@/store/room/selectors';
+import { selectUserProfile } from '@/store/user/selectors';
 import { Feather } from '@expo/vector-icons';
 import { Image } from 'expo-image';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useState } from 'react';
-import { Animated, Easing, FlatList, KeyboardAvoidingView, Platform, Text, TextInput, TouchableOpacity, View } from 'react-native';
-import { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import { useEffect, useMemo, useState } from 'react';
+import { ActivityIndicator, FlatList, KeyboardAvoidingView, Platform, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-
-// --- MOCK DATA ---
-const messages = [
-    { id: '1', type: 'message', text: 'I commented on Figma...', sender: 'other', time: '1 FEB 12:00', avatar: 'https://i.pravatar.cc/150?u=maciej' },
-    { id: '2', type: 'message', text: 'I am in a process of designing some...', sender: 'me', time: '08:12' },
-    { id: '3', type: 'message', text: 'Next month?', sender: 'other', avatar: 'https://i.pravatar.cc/150?u=maciej' },
-    { id: '4', type: 'message', text: '?', sender: 'other', avatar: 'https://i.pravatar.cc/150?u=maciej' },
-    { id: '5', type: 'message', text: 'I am almost finish...', sender: 'me', time: '08:12' },
-    { id: '6', type: 'message', text: 'maciej.kowalski@email.com', sender: 'other', avatar: 'https://i.pravatar.cc/150?u=maciej', isEmail: true, time: '08:43' },
-    { id: '7', type: 'system', text: '3 MAR 13:34', time: '' },
-    { id: '8', type: 'system', text: 'Anybody affected by coronavirus? 👑' },
-    { id: '9', type: 'message', text: 'This is our new manager. She will join chat. Her name is Ola.', sender: 'other', avatar: 'https://i.pravatar.cc/150?u=manager' },
-    { id: '10', type: 'message', text: 'Hello everybody! I\'m Ola. 👋', sender: 'ola', avatar: 'https://i.pravatar.cc/150?u=ola' },
-].reverse();
+import { useDispatch, useSelector } from 'react-redux';
 
 // --- COMPONENTS ---
-const MessageBubble = ({ item }: { item: (typeof messages)[0] }) => {
-    if (item.type === 'system') {
+const MessageBubble = ({ item, currentUsername }: { item: ChatMessage; currentUsername: string | undefined }) => {
+    if (item.type === 'SYSTEM') {
         return (
             <View className="items-center my-2">
-                <Text className="text-text-secondary text-xs px-3 py-1 bg-primary rounded-full">{item.text}</Text>
+                <Text className="text-text-secondary text-xs px-3 py-1 bg-primary rounded-full">{item.content}</Text>
             </View>
         );
     }
 
-    const isMyMessage = item.sender === 'me';
+    const isMyMessage = item.sender.username === currentUsername;
     const bubbleStyle = isMyMessage ? 'bg-accent-blue self-end' : 'bg-primary self-start';
-    const textStyle = item.isEmail ? 'text-yellow-400 underline' : 'text-text-main';
 
     return (
         <View className={`flex-row items-end my-1.5 w-full ${isMyMessage ? 'justify-end' : 'justify-start'}`}>
-            {!isMyMessage && <Image source={{ uri: item.avatar }} className="w-8 h-8 rounded-full mr-2" />}
+            {!isMyMessage && <Image source={{ uri: `https://i.pravatar.cc/150?u=${item.sender.username}` }} className="w-8 h-8 rounded-full mr-2 self-start" />}
             <View className={`max-w-[75%] p-3 rounded-2xl ${bubbleStyle}`}>
-                <Text className={textStyle}>{item.text}</Text>
+                <Text className="text-text-main">{item.content}</Text>
             </View>
         </View>
     );
@@ -48,120 +41,134 @@ const MessageBubble = ({ item }: { item: (typeof messages)[0] }) => {
 export default function ChatRoomScreen() {
     const { id } = useLocalSearchParams();
     const router = useRouter();
-    type InputMode = 'text' | 'voice';
-    const [mode, setMode] = useState<InputMode>('text');
-    const [message, setMessage] = useState('');
+    const dispatch = useDispatch<AppDispatch>();
 
-    // State cho hiệu ứng ghi âm (dùng Reanimated)
-    const recordingProgress = useSharedValue(0);
+    const wsStatus = useSelector((state: RootState) => state.auth.wsStatus);
+    const isWsConnected = wsStatus === 'connected';
 
-    const animatedRecordingStyle = useAnimatedStyle(() => {
-        return {
-            width: `${recordingProgress.value * 100}%`,
+    const roomId = Number(id);
+    const [messageContent, setMessageContent] = useState('');
+
+    // Lấy dữ liệu từ Redux
+    const currentUser = useSelector(selectUserProfile);
+    const messages = useSelector(selectAllMessages);
+    const messageStatus = useSelector(selectMessageStatus);
+    const chatRooms = useSelector(selectAllChatRooms);
+
+    // Tìm thông tin phòng chat hiện tại từ danh sách
+    const currentRoom = useMemo(() => chatRooms.find(room => room.id === roomId), [chatRooms, roomId]);
+
+    // Fetch tin nhắn cũ và dọn dẹp khi thoát
+    useEffect(() => {
+        if (roomId) {
+            dispatch(fetchMessages({ roomId }));
+        }
+
+        // Cleanup function: dọn dẹp tin nhắn của phòng cũ khi thoát
+        return () => {
+            dispatch(clearMessages());
         };
-    });
+    }, [roomId, dispatch]);
 
-    // Hàm xử lý các hành động
+    //TODO: Lắng nghe tin nhắn từ WebSocket (Cần thêm logic này vào WebSocketService)
+    useEffect(() => {
+        const handleNewMessage = (newMessage: ChatMessage) => {
+            if (newMessage.roomId === roomId) {
+                dispatch(addMessage(newMessage));
+            }
+        };
+
+        // Giả sử WebSocketService có một cơ chế để đăng ký listener
+        // wsService.on('newMessage', handleNewMessage);
+
+        // return () => {
+        //     wsService.off('newMessage', handleNewMessage);
+        // };
+    }, [roomId, dispatch]);
+
+
     const handleSendMessage = () => {
-        console.log('Sending message:', message);
-        setMessage('');
+        if (!messageContent.trim() || !isWsConnected) {
+            console.log("Cannot send message. WS Connected:", isWsConnected);
+            return;
+        }
+
+        const payload = {
+            content: messageContent,
+            type: 'TEXT',
+        };
+
+        sendMessage({
+            type: 'CHAT',
+            roomId: roomId,
+            payload: payload
+        });
+
+        setMessageContent('');
     };
 
-    const handleStartRecording = () => {
-        setMode('voice');
-        console.log('Starting recording...');
-        // Bắt đầu animation
-        recordingProgress.value = withTiming(1, { duration: 10000, easing: Easing.linear }); // Giả lập ghi âm 10s
-    };
-
-    const handleStopRecording = () => {
-        console.log('Stopping and sending voice message...');
-        recordingProgress.value = 0; // Reset animation
-        setMode('text');
-    };
-
-    const handleCancelRecording = () => {
-        console.log('Cancelling recording...');
-        recordingProgress.value = 0; // Reset animation
-        setMode('text');
-    };
     return (
         <SafeAreaView className="flex-1 bg-background" edges={['top']}>
             <KeyboardAvoidingView
                 behavior={Platform.OS === "ios" ? "padding" : "height"}
                 className="flex-1"
-                keyboardVerticalOffset={0}
+                keyboardVerticalOffset={Platform.OS === "ios" ? 0 : -100} // Tinh chỉnh cho Android
             >
-                {/* Custom Header */}
-                <View className="flex-row items-center p-3">
+                {/* Custom Header - Hiển thị dữ liệu động */}
+                <View className="flex-row items-center p-3 border-b border-primary">
                     <TouchableOpacity onPress={() => router.back()} className="p-1">
                         <Feather name="chevron-left" size={28} color="white" />
                     </TouchableOpacity>
-                    <View className="flex-row items-center">
-                        <Image source={{ uri: 'https://i.pravatar.cc/150?u=maciej' }} className="w-10 h-10 rounded-full" />
-                        <Image source={{ uri: 'https://i.pravatar.cc/150?u=martina' }} className="w-10 h-10 rounded-full -ml-3 border-2 border-background" />
-                    </View>
-                    <TouchableOpacity onPress={() => router.push(`/chatroom/${id}/settings`)} className="ml-3 flex-1">
-                        <Text className="text-text-main font-bold text-base">Martina Wolna</Text>
-                        <Text className="text-text-secondary text-sm">Maciej Kowalski</Text>
-                    </TouchableOpacity>
+                    {currentRoom && (
+                        <>
+                            <Image source={{ uri: currentRoom.roomAvatarUrl }} className="w-10 h-10 rounded-full ml-2" />
+                            <TouchableOpacity onPress={() => router.push(`/chatroom/${id}/settings`)} className="ml-3 flex-1">
+                                <Text className="text-text-main font-bold text-base">{currentRoom.name}</Text>
+                                <Text className="text-text-secondary text-sm">{currentRoom.memberUsernames.join(', ')}</Text>
+                            </TouchableOpacity>
+                        </>
+                    )}
                 </View>
 
                 {/* Message List */}
-                <FlatList
-                    data={messages}
-                    renderItem={({ item }) => <MessageBubble item={item} />}
-                    keyExtractor={(item) => item.id}
-                    className="px-4 flex-1"
-                    inverted
-                />
+                {messageStatus === 'loading' ? (
+                    <ActivityIndicator size="large" className="flex-1" />
+                ) : (
+                    <FlatList
+                        data={messages}
+                        renderItem={({ item }) => <MessageBubble item={item} currentUsername={currentUser?.username} />}
+                        keyExtractor={(item) => item.id.toString()}
+                        className="px-4 flex-1"
+                        inverted
+                    />
+                )}
 
-                {/* Message Input */}
-                <View className="flex-row items-center bg-primary rounded-full p-2 mx-3 mb-2 space-x-2">
-                    {/* Luôn có nút Camera */}
+
+                {/* Message Input - Đã đơn giản hóa, bạn có thể tích hợp lại logic voice sau */}
+                <View className="flex-row items-center bg-primary p-2 mx-3 mb-2 rounded-full space-x-2">
                     <TouchableOpacity className="w-9 h-9 bg-accent-green rounded-full justify-center items-center">
-                        <Feather name="camera" size={22} color="white" />
+                        <Feather name="camera" size={18} color="white" />
                     </TouchableOpacity>
-
-                    {/* Phần giữa linh hoạt: TextInput hoặc Voice Recorder */}
-                    <View className="flex-1 h-11 bg-secondary rounded-xl justify-center">
-                        {mode === 'text' ? (
-                            <TextInput
-                                placeholder="Write"
-                                placeholderTextColor="#8A8A8E"
-                                className="flex-1 text-white text-base h-9"
-                                value={message}
-                                onChangeText={setMessage}
-                            />
-                        ) : (
-                            // Voice Recorder UI
-                            <View className="flex-row items-center justify-between px-3">
-                                <TouchableOpacity onPress={handleCancelRecording}>
-                                    <Feather name="x" size={22} color="white" />
-                                </TouchableOpacity>
-                                <View className="flex-1 h-1 bg-white/20 mx-3 rounded-full">
-                                    <Animated.View style={animatedRecordingStyle} className="h-full bg-accent-red rounded-full" />
-                                </View>
-                                <Text className="text-white">0:07</Text>
-                            </View>
-                        )}
-                    </View>
-
-                    {/* Nút cuối cùng linh hoạt: Mic, Send, hoặc Stop */}
-                    {message.length > 0 ? (
-                        // Nút SEND
-                        <TouchableOpacity onPress={handleSendMessage} className="w-11 h-11 bg-accent-purple rounded-xl justify-center items-center">
-                            <Feather name="arrow-up" size={22} color="white" />
-                        </TouchableOpacity>
-                    ) : mode === 'text' ? (
-                        // Nút MIC
-                        <TouchableOpacity onPress={handleStartRecording} className="w-11 h-11 bg-secondary rounded-xl justify-center items-center">
-                            <Feather name="mic" size={22} color="white" />
+                    <TextInput
+                        placeholder="Write"
+                        placeholderTextColor="#8A8A8E"
+                        className="flex-1 text-white text-base h-9"
+                        value={messageContent}
+                        onChangeText={setMessageContent}
+                    />
+                    {messageContent.length > 0 ? (
+                        <TouchableOpacity
+                            onPress={handleSendMessage}
+                            // Vô hiệu hóa nút nếu WS chưa kết nối
+                            disabled={!isWsConnected}
+                            // Thay đổi style khi bị vô hiệu hóa
+                            className={`w-9 h-9 rounded-full justify-center items-center ${isWsConnected ? 'bg-accent-blue' : 'bg-gray-500'}`}
+                        >
+                            <Feather name="arrow-up" size={20} color="white" />
                         </TouchableOpacity>
                     ) : (
-                        // Nút STOP (hoặc gửi voice)
-                        <TouchableOpacity onPress={handleStopRecording} className="w-11 h-11 bg-accent-red rounded-xl justify-center items-center">
-                            <Feather name="stop-circle" size={22} color="white" />
+                        <TouchableOpacity className="p-2">
+                            <Feather name="mic" size={20} color="#8A8A8E" />
                         </TouchableOpacity>
                     )}
                 </View>
